@@ -865,7 +865,15 @@ def auto_trim_image(im, bg):
     return rgba.crop(bbox)
 
 
-def _components_of_mask(mask, diag=False):
+class PackingCancelled(Exception):
+    """Raised inside a long autopack when the user stops the flow."""
+
+
+class _PackTimeout(Exception):
+    """Internal: autopack used its time budget and should return its best."""
+
+
+def _components_of_mask(mask, diag=False, cancel=None):
     """返回每个四/八连通块的 bbox 和标签数组。"""
     w, h = mask.size
     raw = mask.tobytes()
@@ -876,15 +884,21 @@ def _components_of_mask(mask, diag=False):
         offsets += [(1, 1), (1, -1), (-1, 1), (-1, -1)]
     comps = []
     for start in range(n):
+        if cancel is not None and (start & 0xFFF) == 0 and cancel():
+            raise PackingCancelled()
         if not raw[start] or labels[start] != -1:
             continue
         cid = len(comps)
         labels[start] = cid
         q = deque([start])
+        visited = 0
         minx = maxx = start % w
         miny = maxy = start // w
         while q:
             pos = q.popleft()
+            visited += 1
+            if cancel is not None and (visited & 0xFFF) == 0 and cancel():
+                raise PackingCancelled()
             px, py = pos % w, pos // w
             if px < minx: minx = px
             elif px > maxx: maxx = px
@@ -1004,29 +1018,41 @@ def _best_pack(sizes, bin_w, bin_h, gap):
     return best
 
 
-def auto_pack_image(im, bg, gap=4, diag=False):
-    """按真实像素多边形排布，不把元素当外接矩形。
-    不旋转；宽高不超过原图；只有确实没有可行方案才回退原图。"""
+def auto_pack_image(im, bg, gap=4, diag=False, cancel=None, time_budget=0.8):
+    """按真实像素排布，不旋转；大图按时间预算尽早返回一个可行结果。
+
+    cancel 在长时间扫描中会被反复检查；用户按下「停止流程」后抛出
+    PackingCancelled，由 FlowRunner 结束当前任务，而不是等扫描跑完。
+    """
+    def _cancelled():
+        return cancel is not None and bool(cancel())
+
     rgba = im.convert("RGBA")
     mask, rgba = _non_bg_mask(rgba, bg)
     if mask.getbbox() is None:
         return None
-    labels, comps = _components_of_mask(mask, diag=diag)
+    if _cancelled():
+        raise PackingCancelled()
+    labels, comps = _components_of_mask(mask, diag=diag, cancel=cancel)
     if not comps:
         return None
     gap = max(0, int(gap or 0))
     W, H = rgba.size
+
     shapes = []
     for comp in comps:
+        if _cancelled():
+            raise PackingCancelled()
         x0, y0, x1, y1 = comp["bbox"]
         bw, bh = x1 - x0, y1 - y0
         rows = []
         drows = []
+        cid = comp["id"]
         for yy in range(bh):
             row = 0
             base = (y0 + yy) * W + x0
             for xx in range(bw):
-                if labels[base + xx] == comp["id"]:
+                if labels[base + xx] == cid:
                     row |= 1 << xx
             rows.append(row)
             d = row
@@ -1036,21 +1062,75 @@ def auto_pack_image(im, bg, gap=4, diag=False):
         shapes.append({"rows": rows, "drows": drows, "w": bw, "h": bh,
                        "area": sum(r.bit_count() for r in rows)})
 
+    n = len(shapes)
+    sizes = [(sh["w"], sh["h"]) for sh in shapes]
+
+    def shelf_candidate():
+        """Linear-time fallback: shelves sorted by height, wide enough to fit."""
+        order = sorted(range(n), key=lambda i: (-sizes[i][1], -sizes[i][0], i))
+        placed = [None] * n
+        x = y = row_h = 0
+        for idx in order:
+            sw, shh = sizes[idx]
+            if sw > W or shh > H:
+                return None
+            if x and x + sw > W:
+                x = 0
+                y += row_h + gap
+                row_h = 0
+            if x + sw > W or y + shh > H:
+                return None
+            placed[idx] = (x, y)
+            x += sw + gap
+            row_h = max(row_h, shh)
+        used_w = max(x + sizes[i][0] for i, (x, y) in enumerate(placed))
+        used_h = max(y + sizes[i][1] for i, (x, y) in enumerate(placed))
+        return (used_w * used_h, max(used_w, used_h), used_w,
+                [(i, x, y) for i, (x, y) in enumerate(placed)])
+
+    # A quick rectangle candidate gives large inputs a good result immediately.
+    best = shelf_candidate()
+    if n <= 64:
+        fast = _best_pack(sizes, W, H, gap)
+        if fast is not None:
+            placed, fw, fh = fast
+            cand = (fw * fh, max(fw, fh), fw,
+                    [(i, x, y) for i, (x, y) in enumerate(placed)
+                     if x is not None])
+            if best is None or cand[:3] < best[:3]:
+                best = cand
+
+    deadline = time.monotonic() + max(0.05, float(time_budget or 0.0))
+
     def try_order(order, bin_w):
         occ = [0] * H
         occ_exp = [0] * H
         positions = []
         for idx in order:
+            if _cancelled():
+                raise PackingCancelled()
+            if time.monotonic() > deadline:
+                raise _PackTimeout()
             sh = shapes[idx]
             sw, shh = sh["w"], sh["h"]
             if sw > bin_w or shh > H:
                 return None
             found = None
             for yy in range(H - shh + 1):
+                if (yy & 7) == 0:
+                    if _cancelled():
+                        raise PackingCancelled()
+                    if time.monotonic() > deadline:
+                        raise _PackTimeout()
                 for xx in range(bin_w - sw + 1):
                     ok = True
                     for j, row in enumerate(sh["rows"]):
                         if occ[yy + j] & (row << xx):
+                            ok = False
+                            break
+                        if not ok:
+                            break
+                        if occ_exp[yy + j] & (row << xx):
                             ok = False
                             break
                         for dy in range(-gap, gap + 1):
@@ -1059,9 +1139,6 @@ def auto_pack_image(im, bg, gap=4, diag=False):
                                 ok = False
                                 break
                         if not ok:
-                            break
-                        if occ_exp[yy + j] & (row << xx):
-                            ok = False
                             break
                     if ok:
                         found = (xx, yy)
@@ -1084,7 +1161,6 @@ def auto_pack_image(im, bg, gap=4, diag=False):
 
     import random
     rng = random.Random(12345)
-    n = len(shapes)
     keys = [
         lambda i: (-shapes[i]["area"], -shapes[i]["h"], -shapes[i]["w"], i),
         lambda i: (-shapes[i]["h"], -shapes[i]["w"], -shapes[i]["area"], i),
@@ -1102,26 +1178,48 @@ def auto_pack_image(im, bg, gap=4, diag=False):
         if o not in orders:
             orders.append(o)
 
-    best = None
     max_w = max(sh["w"] for sh in shapes)
+    timed_out = False
+    poly_best = None
     for bin_w in range(max_w, W + 1):
-        if best is not None and bin_w * H >= best[0]:
+        if _cancelled():
+            raise PackingCancelled()
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
+        # Keep the original narrow-first search behaviour: after the polygon
+        # search has a result, wider bins rarely improve on it and are costly.
+        if poly_best is not None and bin_w * H >= poly_best[0]:
             continue
         for order in orders:
-            res = try_order(order, bin_w)
+            try:
+                res = try_order(order, bin_w)
+            except _PackTimeout:
+                timed_out = True
+                break
             if res is None:
                 continue
             key = res[:3]
-            if best is None or key < best[:3]:
-                best = res
+            if poly_best is None or key < poly_best[:3]:
+                poly_best = res
+        if timed_out:
+            break
+    if poly_best is not None and (best is None or poly_best[:3] < best[:3]):
+        best = poly_best
+
     if best is None:
         return rgba.copy()
     used_area, _mx, _mw, positions = best
     if used_area >= W * H:
         return rgba.copy()
-    out = Image.new("RGBA", (best[2], max(y + shapes[idx]["h"] for idx, x, y in best[3])),
+    out_h = max(y + shapes[idx]["h"] for idx, x, y in positions)
+    if _cancelled():
+        raise PackingCancelled()
+    out = Image.new("RGBA", (best[2], out_h),
                     _bg_rgb(bg) + (255,))
     for idx, x, y in positions:
+        if _cancelled():
+            raise PackingCancelled()
         comp = comps[idx]
         patch = _extract_component(rgba, labels, comp, W)
         out.alpha_composite(patch, (x, y))
@@ -3729,6 +3827,7 @@ class ProgressWindow:
         self._prompt = None
         self._error = ""
         self._error_title = ""
+        self.failed_node_id = None
         self._prompt_result = None
         self._prompt_wait = tk.BooleanVar(master=self.win, value=False)
         self._prompt_var = tk.StringVar(master=self.win, value="")
@@ -3801,6 +3900,9 @@ class ProgressWindow:
             menu.grab_release()
 
     def _press(self, event):
+        if self._hit_tag(event, "locate_failed"):
+            self._locate_failed()
+            return
         if self._prompt is not None:
             if self._hit_tag(event, "prompt_ok"):
                 self._prompt_ok()
@@ -3820,6 +3922,24 @@ class ProgressWindow:
                           event.y_root - self.win.winfo_y())
         self._drag_start = (event.x_root, event.y_root)
         self._drag_moved = False
+
+    def _locate_failed(self):
+        nid = getattr(self, "failed_node_id", None)
+        if nid is None:
+            return
+        try:
+            self.win.attributes("-topmost", False)
+        except Exception:
+            pass
+        try:
+            self.app.open_flow_editor(focus_node=nid, highlight_failed=True)
+        finally:
+            try:
+                if self.win.winfo_exists():
+                    self.win.attributes("-topmost", True)
+                    self.win.lift()
+            except Exception:
+                pass
 
     def _drag(self, event):
         if self._drag_off is None:
@@ -3975,6 +4095,7 @@ class ProgressWindow:
         self._draw()
 
     def mark_failed(self, nid, message="", title="处理失败"):
+        self.failed_node_id = nid
         idx = self.step_index(nid)
         if idx is not None:
             self.failed.add(idx)
@@ -3984,7 +4105,9 @@ class ProgressWindow:
         self._error = str(message or "")
         self._draw()
 
-    def show_error(self, title, message):
+    def show_error(self, title, message, node_id=None):
+        if node_id is not None:
+            self.failed_node_id = node_id
         self.finished = True
         self.success = False
         self.current = -1
@@ -4333,6 +4456,10 @@ class ProgressWindow:
                               font=self.app.F(8))
             y += error_h
 
+        # 失败后左下角从状态字变成一个快捷按钮，点一下跳到流程编辑器的失败节点。
+        locate = (self.finished and not self.success and not self.stopped
+                  and getattr(self, "failed_node_id", None) is not None)
+
         # 停止 / 关闭
         label = "关闭" if self.finished else ("正在停止…" if self.stopped
                                              else "停止流程")
@@ -4343,7 +4470,15 @@ class ProgressWindow:
         c.create_text(bx1 + bw / 2, by1 + bh / 2, text=label,
                       fill=T("DANGER") if not self.finished else T("FG"),
                       font=self.app.F(9, "bold"), tags=("stop",))
-        if self.finished:
+        if locate:
+            lbw, lbh = 112, 28
+            lx, ly = 18, content_total - 38
+            round_rect(c, lx, ly, lx + lbw, ly + lbh, 8,
+                       fill=T("BG2"), outline=T("DANGER"), tags=("locate_failed",))
+            c.create_text(lx + lbw / 2, ly + lbh / 2, text="定位失败节点",
+                          fill=T("DANGER"), font=self.app.F(8, "bold"),
+                          tags=("locate_failed",))
+        elif self.finished:
             status = "完成" if self.success else (
                 "已停止" if self.stopped else "失败")
             status_color = T("OK") if self.success else (
@@ -4351,8 +4486,9 @@ class ProgressWindow:
         else:
             status = f"{len(self.done)} / {len(self.steps)} 步"
             status_color = T("MUTED")
-        c.create_text(18, content_total - 24, text=status, anchor="w",
-                      fill=status_color, font=self.app.F(8))
+        if not locate:
+            c.create_text(18, content_total - 24, text=status, anchor="w",
+                          fill=status_color, font=self.app.F(8))
         try:
             max_top = max(0, content_total - view_h)
             if max_top > 0:
@@ -4922,6 +5058,9 @@ class ExportPackageDialog(tk.Toplevel):
         except Exception:
             pass
         self.images = []
+        self._meta_loading = False
+        self._name_custom = False
+        self._intro_custom = False
 
         head = tk.Frame(self, bg=T("BG"))
         head.pack(fill="x", padx=22, pady=(18, 6))
@@ -4975,7 +5114,10 @@ class ExportPackageDialog(tk.Toplevel):
                              highlightbackground=T("BORDER"),
                              highlightcolor=T("ACCENT"), font=app.F(9))
         self.intro.pack(fill="x", pady=(2, 8))
-        self.intro.insert("1.0", "用 BLUE 图纸工坊制作的流程包。")
+        self.flow_list.bind("<<ListboxSelect>>", self._on_flow_select)
+        self._auto_name = ""
+        self._auto_intro = ""
+        self._apply_auto_meta(force=True)
 
         img_row = tk.Frame(right, bg=T("BG"))
         img_row.pack(fill="x", pady=(2, 4))
@@ -5029,6 +5171,44 @@ class ExportPackageDialog(tk.Toplevel):
                    command=self._export).pack(side="right", padx=(0, 8))
         tk.Label(foot, text=f"输出到 {setting_dir(app, 'export_pkg_dir', '导出的包')}",
                  bg=T("BG"), fg=T("MUTED"), font=app.F(8)).pack(side="left")
+
+    def _selected_flow_names(self):
+        return [self.flow_list.get(i) for i in self.flow_list.curselection()]
+
+    def _auto_meta(self, names):
+        if not names:
+            return "", ""
+        if len(names) == 1:
+            name = names[0]
+            intro = f"流程：{names[0]}\n由 BLUE 图纸工坊导出。"
+        else:
+            name = " + ".join(names)
+            if len(name) > 60:
+                name = name[:59] + "…"
+            intro = ("包含流程：\n" + "\n".join(f"- {n}" for n in names)
+                     + "\n由 BLUE 图纸工坊导出。")
+        return name, intro
+
+    def _apply_auto_meta(self, force=False):
+        names = self._selected_flow_names()
+        if not names:
+            return
+        name, intro = self._auto_meta(names)
+        old_name = getattr(self, "_auto_name", "")
+        old_intro = getattr(self, "_auto_intro", "")
+        cur_name = self.name_var.get()
+        cur_intro = self.intro.get("1.0", "end-1c")
+        # 只有字段仍然等于上一次自动生成的值时才覆盖；用户改过就保留。
+        if force or not cur_name.strip() or cur_name == old_name:
+            self.name_var.set(name)
+        if force or not cur_intro.strip() or cur_intro == old_intro:
+            self.intro.delete("1.0", "end")
+            self.intro.insert("1.0", intro)
+        self._auto_name = name
+        self._auto_intro = intro
+
+    def _on_flow_select(self, _event=None):
+        self._apply_auto_meta()
 
     def _pick_images(self):
         paths = filedialog.askopenfilenames(
@@ -5245,7 +5425,8 @@ class FlowRunner:
                 self.failed_node_id = int(m.group(1))
             self.status("流程未启动：缺少输入")
             self._show_progress_error(
-                "流程缺少输入", "这些节点还不能开始：\n\n" + "\n".join(issues))
+                "流程缺少输入", "这些节点还不能开始：\n\n" + "\n".join(issues),
+                node_id=self.failed_node_id)
             return False
 
         # 只把“在流程线上、会执行、带旗帜”的节点放进进度
@@ -5759,7 +5940,14 @@ class FlowRunner:
                 out.add(item.copy())
                 continue
             old_size = item.image.size
-            packed = auto_pack_image(item.image, self.bg, gap=gap, diag=diag)
+            try:
+                packed = auto_pack_image(item.image, self.bg, gap=gap,
+                                         diag=diag,
+                                         cancel=lambda: self.cancelled)
+            except PackingCancelled:
+                return False
+            if self.cancelled:
+                return False
             if packed is None:
                 out.add(make_empty_item(item))
                 self.run_log.append(f"自动装箱 #{node.id}：空图 → delete_me")
@@ -6110,16 +6298,287 @@ def center_window(win, width, height):
         sh = win.winfo_screenheight()
     except Exception:
         return
+    # 高 DPI / 小屏幕：别把窗口撑出屏幕。调用方仍可按需设置 minsize。
+    width = min(int(width), max(320, sw - 24))
+    height = min(int(height), max(240, sh - 56))
     x = max(0, (sw - width) // 2)
-    y = max(0, (sh - height) // 3)
+    y = max(0, min((sh - height) // 3, sh - height - 32))
     win.geometry(f"{width}x{height}+{x}+{y}")
+
+
+# ====================================================================
+# 通用：悬停提示与编辑历史
+# ====================================================================
+
+TERM_TIPS = {
+    "blueprint": "蓝图：把示例图上的选区、矩形贴到画布，排好位置、图层顺序和命名。只决定拼成什么样。",
+    "source": "源文件：整张皮肤 PNG。主界面选过源文件时，优先用主界面的那一张。",
+    "pause": "暂停：在进度窗里问名字、提示或改图。有图输入时，当前图会写到 临时/。",
+    "make": "Make 合并：把最多 16 个图像 / 图组输入合成一组。没接的输入跳过。",
+    "break": "Break 拆分：把上游图组拆成多张图。输出口数量跟着上游自动变。",
+    "autotrim": "自动裁白：裁掉四边和「设置 → 导出背景」相同的颜色。名字来自旧叫法，裁的不一定是白色。",
+    "autoborder": "增加边缘：在四周加上「设置 → 导出背景」颜色，厚度可调；是自动裁白的反向操作。",
+    "autopack": "自动装箱：把被导出背景色隔开的元素重新摆紧。不旋转、不合并多张图；装不下或没变好时保持原图。",
+    "upscale": "放大：整张图按整数倍放大。放蓝图前会改变 L/W；放蓝图后不影响名字。",
+    "rename": "重命名：按模板给这一组图改名。{Text} 只取本节点自己的 Text 输入。",
+    "judge": "判断：按表达式走 if / else，只放行选中的分支。支持 Text 和图像输入。",
+    "export": "导出：把图写到文件夹；字符输入是文件夹名，图片名默认用图自己的名字。",
+    "input": "输入：示例皮肤和选区只用于设计时参照，运行时不读取这张示例图。",
+    "canvas": "画布：输出图的尺寸。把选区或矩形贴上来，图层最上面的一行压在最上层。",
+    "result": "Result：一张画布对应一张输出图；命名模板写在这里，例如 {Skin}_{L}x{W}。",
+    "rect": "矩形：纯色块、描边或蒙版。可以作为画布素材，也可以只用来遮挡下层。",
+}
+
+HUB_LABELS = {
+    "src": "源文件", "pick": "选择源文件", "edit": "编辑流程",
+    "run": "启动流程", "flow": "流程下拉", "plus": "新建流程",
+    "tool_bp": "蓝图编辑器", "tool_am": "资源管理器",
+    "tool_export": "导出包", "tool_about": "关于",
+    "tool_doc": "使用教程", "tool_set": "设置",
+}
+
+HUB_TIPS = {
+    "src": "源文件：整张 Minecraft 皮肤 PNG。也可以把图片文件拖进来。\nCtrl+O 选择源文件。",
+    "edit": "编辑流程：打开节点图，串起源文件、蓝图、处理和导出。\nCtrl+E 打开流程编辑器。",
+    "run": "启动流程：用当前源文件和所选流程跑一遍。\nF5 启动。",
+    "flow": "流程：决定这次按什么顺序处理。流程和蓝图分开保存，可以分享或导出成包。",
+    "tool_bp": "蓝图编辑器：框选区、贴到画布、排图层顺序，并给每张 Result 写命名模板。\nCtrl+B 打开。",
+    "tool_am": "资源管理器：浏览导出的 PNG、管理文件夹映射和文件。\nCtrl+M 打开。",
+    "tool_export": "导出包：选一条流程是捆绑包，选多条是整合包；自动带上引用的蓝图。\nCtrl+Shift+E 打开。",
+    "plus": "新建流程：创建一条新的流程 JSON。",
+    "pick": "选择源文件；也可以把皮肤图片直接拖进窗口。",
+    "tool_about": "关于 BLUE 的版本与项目说明。",
+    "tool_doc": "打开内置使用教程。",
+    "tool_set": "设置主题、导出背景（联动自动裁白 / 增加边缘 / 自动装箱）、文件夹位置和软件更新。",
+}
+
+
+class FloatingTip:
+    """跟着鼠标 / 控件出现的只读提示，不接收焦点。"""
+
+    def __init__(self, app, owner):
+        self.app = app
+        self.owner = owner
+        self.win = None
+        self.text = ""
+
+    def show(self, text, x_root, y_root):
+        if not text:
+            self.hide()
+            return
+        try:
+            if self.win is None or not self.win.winfo_exists():
+                T = self.app.T
+                self.win = tk.Toplevel(self.owner)
+                self.win.overrideredirect(True)
+                self.win.attributes("-topmost", True)
+                self.win.configure(bg=self.app.T("BORDER"))
+                self.label = tk.Label(
+                    self.win, bg=T("CARD"), fg=T("FG"),
+                    font=self.app.F(9), justify="left", anchor="w",
+                    wraplength=310, padx=10, pady=7)
+                self.label.pack(padx=1, pady=1)
+            if text != self.text:
+                self.label.configure(text=text)
+                self.text = text
+                self.win.update_idletasks()
+            wid = self.win.winfo_reqwidth()
+            hgt = self.win.winfo_reqheight()
+            sw = self.win.winfo_screenwidth()
+            sh = self.win.winfo_screenheight()
+            x = min(max(8, int(x_root) + 14), sw - wid - 8)
+            y = int(y_root) + 18
+            if y + hgt > sh - 8:
+                y = int(y_root) - hgt - 12
+            self.win.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.win.lift()
+        except Exception:
+            self.hide()
+
+    def hide(self):
+        try:
+            if self.win is not None and self.win.winfo_exists():
+                self.win.destroy()
+        except Exception:
+            pass
+        self.win = None
+        self.text = ""
+
+
+class HoverTip:
+    """给普通 Tk 控件加延迟悬停提示。"""
+
+    def __init__(self, app, widget, text, delay=500):
+        self.app = app
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self.job = None
+        self.tip = FloatingTip(app, widget)
+        widget.bind("<Enter>", self._enter, add="+")
+        widget.bind("<Leave>", self._leave, add="+")
+        widget.bind("<ButtonPress>", self._leave, add="+")
+        widget.bind("<Destroy>", self._leave, add="+")
+
+    def _enter(self, _event=None):
+        self._cancel()
+        try:
+            self.job = self.widget.after(self.delay, self._show)
+        except Exception:
+            pass
+
+    def _show(self):
+        self.job = None
+        try:
+            if not self.widget.winfo_exists():
+                return
+            self.tip.show(self.text, self.widget.winfo_rootx() + 12,
+                          self.widget.winfo_rooty() + self.widget.winfo_height())
+        except Exception:
+            pass
+
+    def _leave(self, _event=None):
+        self._cancel()
+        self.tip.hide()
+
+    def _cancel(self):
+        if self.job is not None:
+            try:
+                self.widget.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+
+
+class EditHistoryMixin:
+    """快照式撤销 / 重做。编辑器把 dirty 设回 True 时自动记一笔。"""
+
+    HISTORY_LIMIT = 80
+    HISTORY_DELAY = 220
+
+    def _history_setup(self):
+        self._dirty = False
+        self._undo_stack = []
+        self._redo_stack = []
+        self._history_job = None
+        self._history_applying = False
+        self._history_ready = True
+        self._history_current = self._history_snapshot()
+
+    @property
+    def dirty(self):
+        return getattr(self, "_dirty", False)
+
+    @dirty.setter
+    def dirty(self, value):
+        self._dirty = bool(value)
+        if (value and getattr(self, "_history_ready", False)
+                and not getattr(self, "_history_applying", False)):
+            self._schedule_history()
+
+    def _history_snapshot(self):
+        raise NotImplementedError
+
+    def _history_restore(self, state):
+        raise NotImplementedError
+
+    def _schedule_history(self):
+        job = getattr(self, "_history_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._history_job = self.after(self.HISTORY_DELAY,
+                                       self._history_commit)
+
+    def _history_commit(self):
+        self._history_job = None
+        if not getattr(self, "_history_ready", False):
+            return
+        if getattr(self, "_history_applying", False):
+            return
+        try:
+            now = self._history_snapshot()
+        except Exception:
+            return
+        if now == self._history_current:
+            return
+        self._undo_stack.append(self._history_current)
+        if len(self._undo_stack) > self.HISTORY_LIMIT:
+            del self._undo_stack[0]
+        self._redo_stack.clear()
+        self._history_current = now
+
+    def _history_cancel_job(self):
+        job = getattr(self, "_history_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._history_job = None
+
+    def _history_undo(self):
+        self._history_cancel_job()
+        self._history_commit()
+        if not self._undo_stack:
+            self.app.toast("没有可撤销的操作")
+            return "break"
+        prev = self._undo_stack.pop()
+        self._redo_stack.append(self._history_current)
+        self._history_current = prev
+        self._history_applying = True
+        try:
+            self._history_restore(prev)
+        finally:
+            self._history_applying = False
+        self._dirty = True
+        self.app.toast("已撤销")
+        return "break"
+
+    def _history_redo(self):
+        self._history_cancel_job()
+        self._history_commit()
+        if not self._redo_stack:
+            self.app.toast("没有可重做的操作")
+            return "break"
+        nxt = self._redo_stack.pop()
+        self._undo_stack.append(self._history_current)
+        self._history_current = nxt
+        self._history_applying = True
+        try:
+            self._history_restore(nxt)
+        finally:
+            self._history_applying = False
+        self._dirty = True
+        self.app.toast("已重做")
+        return "break"
+
+    def _history_reset(self):
+        self._history_cancel_job()
+        self._undo_stack = []
+        self._redo_stack = []
+        if getattr(self, "_history_ready", False):
+            try:
+                self._history_current = self._history_snapshot()
+            except Exception:
+                pass
+
+    def _history_key(self, func):
+        def handler(event=None):
+            w = getattr(event, "widget", None)
+            if isinstance(w, (tk.Entry, tk.Text, ttk.Combobox)):
+                return None
+            return func()
+        return handler
 
 
 # ====================================================================
 # 流程编辑器（曲线连线）
 # ====================================================================
 
-class FlowEditor(tk.Toplevel):
+class FlowEditor(EditHistoryMixin, tk.Toplevel):
     NODE_W = 266
     HEADER_H = 34
     PARAM_H = 19
@@ -6127,7 +6586,7 @@ class FlowEditor(tk.Toplevel):
     PAD = 12
     PORT_R = 6.5
 
-    def __init__(self, app, flow_name, focus_node=None):
+    def __init__(self, app, flow_name, focus_node=None, highlight_failed=False):
         super().__init__(app.root)
         self.app = app
         self.flow_name = flow_name
@@ -6135,6 +6594,9 @@ class FlowEditor(tk.Toplevel):
         if self.wf is None:
             bp_name = BP_REPO.ensure_default()
             self.wf = make_default_workflow(flow_name, bp_name)
+        self.failed_node_id = focus_node if highlight_failed else None
+        self._hover_tip = None
+        self._history_setup()
         self.dirty = False
 
         self.zoom = 1.0
@@ -6157,10 +6619,10 @@ class FlowEditor(tk.Toplevel):
         self.title(f"流程编辑器 — {flow_name}")
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        win_w = min(1440, max(1000, sw - 80))
-        win_h = min(900, max(620, sh - 110))
+        win_w = min(1440, max(860, sw - 32))
+        win_h = min(900, max(520, sh - 96))
         center_window(self, win_w, win_h)
-        self.minsize(920, 600)
+        self.minsize(min(820, sw - 32), min(520, sh - 80))
         self.configure(bg=app.T("BG"))
         self.transient(app.root)
 
@@ -6203,6 +6665,22 @@ class FlowEditor(tk.Toplevel):
             cache.clear()
         cache[key] = fit
         return fit
+
+    def _history_snapshot(self):
+        return json.dumps(self.wf.to_dict(), ensure_ascii=False,
+                          sort_keys=True, separators=(",", ":"))
+
+    def _history_restore(self, state):
+        self.wf = Workflow.from_dict(json.loads(state))
+        valid = set(self.wf.nodes)
+        self.selected_ids &= valid
+        if self.selected_id not in valid:
+            self.selected_id = next(iter(self.selected_ids), None)
+        if self.failed_node_id not in valid:
+            self.failed_node_id = None
+        self._fit_cache = {}
+        self._build_params()
+        self._render()
 
     # ---------- 基础 ----------
     def _build(self):
@@ -6378,8 +6856,11 @@ class FlowEditor(tk.Toplevel):
             ("关闭", self._on_close, ""),
         ])
         add_menu("编辑(E)", [
+            ("撤销", self._history_undo, "Ctrl+Z"),
+            ("重做", self._history_redo, "Ctrl+Y"),
+            (None, None, ""),
             ("删除选中节点", self._delete_selected, "Delete"),
-            ("自动对齐", self._auto_align, ""),
+            ("自动对齐", self._auto_align, "R"),
         ])
         add_menu("视图(V)", [
             ("适应画布", self._fit_view, ""),
@@ -6422,11 +6903,19 @@ class FlowEditor(tk.Toplevel):
         c.bind("<Button-4>", lambda e: self._on_wheel(e, up=True))
         c.bind("<Button-5>", lambda e: self._on_wheel(e, down=True))
         c.bind("<Button-3>", self._on_right_click)
+        c.bind("<Motion>", self._hover_motion)
+        c.bind("<Leave>", lambda e: self._hover_clear())
         if sys.platform == "darwin":
             c.bind("<Control-Button-1>", self._on_right_click)
         c.bind("<Configure>", lambda e: self._render())
         self.bind("<Delete>", lambda e: self._delete_selected())
         self.bind("<Control-s>", lambda e: self._on_save())
+        self.bind("<Control-z>", self._history_key(self._history_undo))
+        self.bind("<Control-Z>", self._history_key(self._history_undo))
+        self.bind("<Control-y>", self._history_key(self._history_redo))
+        self.bind("<Control-Y>", self._history_key(self._history_redo))
+        self.bind("<Key-r>", self._key_align)
+        self.bind("<Key-R>", self._key_align)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._build_params()
@@ -6441,8 +6930,41 @@ class FlowEditor(tk.Toplevel):
             "Alt + 左键点端口圆点：删除连线\n"
             "右键空白：添加节点 / 自动对齐\n"
             "右键节点：跳过 / 删除\n"
-            "Delete：删除选中节点",
+            "Ctrl+Z：撤销   Ctrl+Y：重做\n"
+            "R：自动对齐\n"
+            "Delete：删除选中节点\n"
+            "悬停节点：查看节点术语说明",
             parent=self)
+
+    def _key_align(self, event=None):
+        w = getattr(event, "widget", None)
+        if isinstance(w, (tk.Entry, tk.Text, ttk.Combobox)):
+            return None
+        self._auto_align()
+        return "break"
+
+    def _hover_motion(self, event=None):
+        if event is None or self.drag_mode is not None:
+            self._hover_clear()
+            return
+        try:
+            nid = self._hit_node(event.x, event.y)
+        except Exception:
+            nid = None
+        node = self.wf.nodes.get(nid) if nid is not None else None
+        if node is None:
+            self._hover_clear()
+            return
+        if self._hover_tip is None:
+            self._hover_tip = FloatingTip(self.app, self)
+        title = NODE_TYPES.get(node.type, {}).get("title", node.type)
+        tip = TERM_TIPS.get(node.type, "")
+        self._hover_tip.show(f"{title}\n{tip}" if tip else title,
+                             event.x_root, event.y_root)
+
+    def _hover_clear(self):
+        if self._hover_tip is not None:
+            self._hover_tip.hide()
 
     def w2s(self, x, y):
         return ((x - self.pan_x) * self.zoom,
@@ -6622,7 +7144,8 @@ class FlowEditor(tk.Toplevel):
 
         selected = node.id in self.selected_ids
         primary = (node.id == self.selected_id)
-        border = T("ACCENT") if selected else T("BORDER")
+        failed = (node.id == getattr(self, "failed_node_id", None))
+        border = T("DANGER") if failed else (T("ACCENT") if selected else T("BORDER"))
         body = T("CARD")
         if node.skip:
             border = T("MUTED")
@@ -6639,6 +7162,12 @@ class FlowEditor(tk.Toplevel):
         else:
             edge = IconButton._mix(T("BORDER"), type_color, 0.28)
         bw = 2.4 if primary else (1.8 if selected else 1.0)
+        if failed:
+            bw = max(bw, 2.4)
+            c.create_rectangle(x - 4 * z, y - 4 * z,
+                               x + w + 4 * z, y + h + 4 * z,
+                               outline=T("DANGER"), width=max(1.0, 1.3 * z),
+                               dash=(4, 3))
         # Canvas 形状卡片在每次缩放时不用重建抗锯齿位图，拖动和滚轮更顺。
         round_rect(c, x, y, x + w, y + h, 12 * z, fill=body,
                    outline=edge, width=bw)
@@ -6671,6 +7200,11 @@ class FlowEditor(tk.Toplevel):
         c.create_oval(fx - fr, fy - fr, fx + fr, fy + fr,
                       fill=flag_color if on else T("CARD"),
                       outline=flag_color, width=1.6)
+        if failed:
+            c.create_text(x + w - 34 * self.zoom, y + 11 * self.zoom,
+                          text="失败", anchor="e", fill=T("DANGER"),
+                          font=(self.app._font_family,
+                                max(1, int(8 * self.zoom)), "bold"))
 
         psize = max(1, int(8 * self.zoom))
         for i, line in enumerate(params):
@@ -6710,6 +7244,7 @@ class FlowEditor(tk.Toplevel):
 
     def _handle_press(self, event):
         sx, sy = event.x, event.y
+        self._hover_clear()
         port = self._hit_port(sx, sy)
         if port is not None and self._is_alt(event):
             side, nid, p = port
@@ -7118,6 +7653,14 @@ class FlowEditor(tk.Toplevel):
             self._render()
 
     def _delete_node(self, nid):
+        node = self.wf.nodes.get(nid)
+        if node is None:
+            return
+        title = NODE_TYPES.get(node.type, {}).get("title", node.type)
+        if not messagebox.askyesno(
+                "删除节点", f"删除节点「{title}」？\n相关连线也会一起删除。",
+                parent=self):
+            return
         self.wf.remove_node(nid)
         self.selected_ids.discard(nid)
         if self.selected_id == nid:
@@ -7264,6 +7807,7 @@ class FlowEditor(tk.Toplevel):
         self.flow_name = name
         self.title(f"流程编辑器 — {name}")
         self._on_save()
+        self._history_reset()
 
     def _open_external(self):
         path = filedialog.askopenfilename(
@@ -7296,6 +7840,7 @@ class FlowEditor(tk.Toplevel):
         self.dirty = False
         self.selected_ids = set()
         self.selected_id = None
+        self._history_reset()
         self._build_params()
         self.app.refresh_workflow_list()
         self._fit_view()
@@ -7539,11 +8084,16 @@ class FlowEditor(tk.Toplevel):
                      font=self.app.F(8), wraplength=290, justify="left",
                      anchor="w").pack(fill="x", pady=(10, 0))
         if node.type in ("autotrim", "autopack", "autoborder"):
-            tk.Label(self.params_body,
-                     text=f"当前背景色：{self.app.settings.get('bg_color_hex', '#ffffff')}（设置里可改）",
-                     bg=CARD, fg=ACCENT, font=self.app.F(8),
-                     wraplength=290, justify="left", anchor="w").pack(
-                         fill="x", pady=(6, 0))
+            bg_hint = tk.Label(
+                self.params_body,
+                text=f"当前背景色：{self.app.settings.get('bg_color_hex', '#ffffff')}（设置里可改）",
+                bg=CARD, fg=ACCENT, font=self.app.F(8),
+                wraplength=290, justify="left", anchor="w")
+            bg_hint.pack(fill="x", pady=(6, 0))
+            HoverTip(
+                self.app, bg_hint,
+                "导出背景与节点联动：自动裁白 / 自动装箱按这个颜色识别背景；"
+                "增加边缘用这个颜色补边；导出也用它填充或作为背景。")
 
     def _edit_blueprint(self, nid):
         node = self.wf.nodes.get(nid)
@@ -7716,7 +8266,7 @@ BP_SELECT_COLORS = ("#6cb4ff", "#ffb86c", "#7ee787", "#f78fb3",
                     "#b48ead", "#56cfe1", "#ffd166", "#c3a6ff")
 
 
-class BlueprintEditor(tk.Toplevel):
+class BlueprintEditor(EditHistoryMixin, tk.Toplevel):
     """输入（示例图）→ 画布（贴图排版）→ Result（命名）。"""
 
     def __init__(self, app, name=None):
@@ -7734,6 +8284,8 @@ class BlueprintEditor(tk.Toplevel):
         self.bp = bp
         self.ref_image = self._load_ref_image()
 
+        self._hover_tip = None
+        self._history_setup()
         self.dirty = False
         self.selected_id = None
         self.selected_ids = set()
@@ -7765,9 +8317,9 @@ class BlueprintEditor(tk.Toplevel):
         self.title(f"蓝图编辑器 — {self.bp.name}")
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        center_window(self, min(1440, max(1060, sw - 70)),
-                      min(900, max(700, sh - 100)))
-        self.minsize(1060, 700)
+        center_window(self, min(1440, max(900, sw - 32)),
+                      min(900, max(560, sh - 86)))
+        self.minsize(min(900, sw - 32), min(560, sh - 80))
         self.configure(bg=app.T("BG"))
         self.transient(app.root)
 
@@ -7805,6 +8357,86 @@ class BlueprintEditor(tk.Toplevel):
             return load_rgba(path)
         except Exception:
             return None
+
+    def _history_snapshot(self):
+        return json.dumps(self.bp.to_dict(), ensure_ascii=False,
+                          sort_keys=True, separators=(",", ":"))
+
+    def _history_restore(self, state):
+        self.bp = Blueprint.from_dict(json.loads(state))
+        self.bp_name = self.bp.name
+        self.ref_image = self._load_ref_image()
+        valid = set(self.bp.nodes)
+        self.selected_ids &= valid
+        if self.selected_id not in valid:
+            self.selected_id = next(iter(self.selected_ids), None)
+        sel_ids = {s.id for s in self.bp.selections}
+        if self.sel_selection_id not in sel_ids:
+            self.sel_selection_id = next(iter(sel_ids), None)
+        canvas = self._current_canvas()
+        if canvas is None or self.bp.mapping(canvas, self.sel_mapping_id) is None:
+            self.sel_mapping_id = None
+        self._build_input_panel()
+        self._build_canvas_panel()
+        self._update_summary()
+        self._render()
+
+    def _auto_align(self):
+        nodes = list(self.bp.nodes.values())
+        if not nodes:
+            return
+        groups = {
+            "input": sorted((n for n in nodes if n.kind == "input"),
+                            key=lambda n: (n.y, n.id)),
+            "rect": sorted((n for n in nodes if n.kind == "rect"),
+                           key=lambda n: (n.y, n.id)),
+            "canvas": sorted((n for n in nodes if n.kind == "canvas"),
+                             key=lambda n: (n.y, n.id)),
+            "result": sorted((n for n in nodes if n.kind == "result"),
+                             key=lambda n: (n.y, n.id)),
+        }
+        for i, n in enumerate(groups["input"]):
+            n.x, n.y = 40.0, 140.0 + i * 170.0
+        for i, n in enumerate(groups["rect"]):
+            n.x, n.y = 40.0, 270.0 + i * 190.0
+        for i, n in enumerate(groups["canvas"]):
+            n.x, n.y = 330.0, 110.0 + i * 180.0
+        for i, n in enumerate(groups["result"]):
+            n.x, n.y = 700.0, 110.0 + i * 180.0
+        self.dirty = True
+        self._render()
+        self._fit_view()
+        self.app.toast("已按类型对齐节点")
+
+    def _key_align(self, event=None):
+        w = getattr(event, "widget", None)
+        if isinstance(w, (tk.Entry, tk.Text, ttk.Combobox)):
+            return None
+        self._auto_align()
+        return "break"
+
+    def _hover_motion(self, event=None):
+        if event is None or self.drag_mode or self._drag or self._box_rect is not None:
+            self._hover_clear()
+            return
+        try:
+            nid = self._node_at(event.x, event.y)
+        except Exception:
+            nid = None
+        node = self.bp.nodes.get(nid) if nid is not None else None
+        if node is None or node.kind not in ("input", "canvas", "result", "rect"):
+            self._hover_clear()
+            return
+        if self._hover_tip is None:
+            self._hover_tip = FloatingTip(self.app, self)
+        titles = {"input": "输入与示例图", "canvas": "画布", "result": "Result",
+                  "rect": "矩形"}
+        self._hover_tip.show(f"{titles[node.kind]}\n{TERM_TIPS[node.kind]}",
+                             event.x_root, event.y_root)
+
+    def _hover_clear(self):
+        if self._hover_tip is not None:
+            self._hover_tip.hide()
 
     def _current_canvas(self):
         node = self.bp.nodes.get(self.selected_id)
@@ -8013,7 +8645,11 @@ class BlueprintEditor(tk.Toplevel):
             ("导入示例图…", self._import_ref, ""),
         ])
         add_menu("编辑(E)", [
+            ("撤销", self._history_undo, "Ctrl+Z"),
+            ("重做", self._history_redo, "Ctrl+Y"),
+            (None, None, ""),
             ("删除选中节点", self._delete_selected, "Delete"),
+            ("自动对齐", self._auto_align, "R"),
         ])
         add_menu("视图(V)", [
             ("适应画布", self._fit_view, ""),
@@ -8021,6 +8657,7 @@ class BlueprintEditor(tk.Toplevel):
             ("放大画布预览", self.open_board_fullscreen, ""),
         ])
         add_menu("帮助(H)", [
+            ("快捷键", self._show_shortcuts, ""),
             ("使用教程", self.app.open_tutorial, ""),
         ])
         self.summary_var = tk.StringVar(value="")
@@ -8114,6 +8751,14 @@ class BlueprintEditor(tk.Toplevel):
         c.bind("<Configure>", lambda e: self._render())
         self.bind("<Delete>", lambda e: self._delete_selected())
         self.bind("<Control-s>", lambda e: self._save())
+        c.bind("<Motion>", self._hover_motion)
+        c.bind("<Leave>", lambda e: self._hover_clear())
+        self.bind("<Control-z>", self._history_key(self._history_undo))
+        self.bind("<Control-Z>", self._history_key(self._history_undo))
+        self.bind("<Control-y>", self._history_key(self._history_redo))
+        self.bind("<Control-Y>", self._history_key(self._history_redo))
+        self.bind("<Key-r>", self._key_align)
+        self.bind("<Key-R>", self._key_align)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._hot_image = None
@@ -8398,6 +9043,11 @@ class BlueprintEditor(tk.Toplevel):
     def _delete_selection(self):
         sel = self.bp.selection(self.sel_selection_id) if self.sel_selection_id else None
         if sel is None:
+            return
+        if not messagebox.askyesno(
+                "删除选区",
+                f"删除选区「{sel.name}」？\n使用它的映射也会一起删除。",
+                parent=self):
             return
         self.bp.remove_selection(sel.id)
         self.sel_selection_id = None
@@ -9142,6 +9792,14 @@ class BlueprintEditor(tk.Toplevel):
     def _delete_rect(self, node):
         if self.rr_sel_rect_id is None:
             return
+        rect = next((r for r in node.rects if r.id == self.rr_sel_rect_id), None)
+        if rect is None:
+            return
+        if not messagebox.askyesno(
+                "删除矩形",
+                f"删除矩形「{rect.name}」？\n使用它的映射也会一起删除。",
+                parent=self):
+            return
         self.bp.remove_rect(node, self.rr_sel_rect_id)
         self.rr_sel_rect_id = (node.rects[0].id if node.rects else None)
         self.dirty = True
@@ -9494,6 +10152,11 @@ class BlueprintEditor(tk.Toplevel):
         canvas = self._current_canvas()
         mp = self._current_mapping()
         if canvas is None or mp is None:
+            return
+        if not messagebox.askyesno(
+                "删除映射",
+                f"删除「{canvas.name}」上的这个映射？\n之后可以用 Ctrl+Z 撤销。",
+                parent=self):
             return
         self.bp.remove_mapping(canvas, mp.id)
         self.sel_mapping_id = None
@@ -10200,6 +10863,11 @@ class BlueprintEditor(tk.Toplevel):
         if node.kind == "input":
             self.app.toast("输入节点不能删除")
             return
+        if not messagebox.askyesno(
+                "删除节点",
+                f"删除节点「{node.name}」？\n相关连线和它里面的素材也会一起删掉。",
+                parent=self):
+            return
         self.bp.remove_node(nid)
         self.selected_ids.discard(nid)
         if self.selected_id == nid:
@@ -10261,6 +10929,7 @@ class BlueprintEditor(tk.Toplevel):
         self._update_summary()
         self._render()
         self._fit_view()
+        self._history_reset()
         return True
 
     def _maybe_save(self):
@@ -10342,6 +11011,7 @@ class BlueprintEditor(tk.Toplevel):
         self.bp_var.set(name)
         self._save()
         self._refresh_bp_list()
+        self._history_reset()
 
     def _open_external(self):
         path = filedialog.askopenfilename(
@@ -10453,6 +11123,21 @@ class BlueprintEditor(tk.Toplevel):
             win.focus_force()
             return
         self._fs_board = FullscreenPreview(self, "board")
+
+    def _show_shortcuts(self):
+        messagebox.showinfo(
+            "蓝图编辑器快捷键",
+            "中键拖动：平移画布\n"
+            "滚轮：缩放\n"
+            "左键拖空白：框选节点\n"
+            "Delete：删除选中节点\n"
+            "Ctrl+Z：撤销   Ctrl+Y：重做\n"
+            "R：自动对齐节点\n"
+            "W：开关网格（鼠标在输入图上）\n"
+            "F：放大编辑当前预览\n"
+            "Esc：退出放大预览\n"
+            "悬停节点：查看术语说明",
+            parent=self)
 
     def _on_close(self):
         if not self._maybe_save():
@@ -10834,6 +11519,14 @@ class FullscreenPreview(tk.Toplevel):
     def _delete_selection(self):
         if self.mode != "input" or self.sel_id is None:
             return
+        sel = self.editor.bp.selection(self.sel_id)
+        if sel is None:
+            return
+        if not messagebox.askyesno(
+                "删除选区",
+                f"删除选区「{sel.name}」？\n使用它的映射也会一起删除。",
+                parent=self):
+            return
         self.editor.bp.remove_selection(self.sel_id)
         self.sel_id = None
         self.editor.sel_selection_id = None
@@ -10893,6 +11586,11 @@ class FullscreenPreview(tk.Toplevel):
         canvas = self._current_canvas()
         mp = self._current_mapping()
         if canvas is None or mp is None:
+            return
+        if not messagebox.askyesno(
+                "删除映射",
+                f"删除「{canvas.name}」上的这个映射？",
+                parent=self):
             return
         self.editor.bp.remove_mapping(canvas, mp.id)
         self.map_id = None
@@ -11310,9 +12008,9 @@ class AssetManager(tk.Toplevel):
         self.title("资源管理器")
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        center_window(self, min(1180, max(940, sw - 120)),
-                      min(780, max(580, sh - 120)))
-        self.minsize(860, 540)
+        center_window(self, min(1180, max(820, sw - 32)),
+                      min(780, max(500, sh - 96)))
+        self.minsize(min(760, sw - 32), min(480, sh - 80))
         self.configure(bg=app.T("BG"))
         self.transient(app.root)
 
@@ -11320,6 +12018,7 @@ class AssetManager(tk.Toplevel):
         self.history = []
         self.mappings = []
         self._items = []
+        self._all_items = []
         self._thumbs = []
         self._icon_cache = {}
         self.selected = set()
@@ -11329,6 +12028,8 @@ class AssetManager(tk.Toplevel):
         self._box_start = None
         self._box_id = None
         self._menu_targets = []
+        self.search_var = tk.StringVar(master=self)
+        self.sort_var = tk.StringVar(master=self, value="名称 A→Z")
         self._build()
         self.reload_mappings()
         defaults = [m for m in self.mappings if m.get("default")]
@@ -11342,6 +12043,7 @@ class AssetManager(tk.Toplevel):
         self.bind("<Delete>", lambda e: self._delete_selected())
         self.bind("<F2>", lambda e: self._rename_selected())
         self.bind("<Escape>", lambda e: self._clear_selection())
+        self.bind("<Control-f>", self._focus_search)
 
     # ---------- UI ----------
     def _build(self):
@@ -11395,7 +12097,7 @@ class AssetManager(tk.Toplevel):
         right = tk.Frame(body, bg=CARD,
                          highlightthickness=1, highlightbackground=BORDER)
         right.grid(row=0, column=1, sticky="nsew")
-        right.grid_rowconfigure(1, weight=1)
+        right.grid_rowconfigure(2, weight=1)
         right.grid_columnconfigure(0, weight=1)
 
         bar = tk.Frame(right, bg=CARD_HEADER)
@@ -11418,12 +12120,37 @@ class AssetManager(tk.Toplevel):
         tk.Label(bar, textvariable=self.sel_var, bg=CARD_HEADER,
                  fg=MUTED, font=self.app.F(8)).pack(side="right", padx=8)
 
+        tools = tk.Frame(right, bg=CARD)
+        tools.grid(row=1, column=0, columnspan=2, sticky="ew",
+                   padx=8, pady=(8, 6))
+        tk.Label(tools, text="搜索", bg=CARD, fg=MUTED,
+                 font=self.app.F(8)).pack(side="left")
+        self.search_entry = tk.Entry(
+            tools, textvariable=self.search_var, bg=BG2, fg=FG,
+            insertbackground=FG, relief="flat", highlightthickness=1,
+            highlightbackground=BORDER, highlightcolor=ACCENT,
+            font=self.app.F(9))
+        self.search_entry.pack(side="left", fill="x", expand=True,
+                               padx=(6, 10), ipady=2)
+        self.search_entry.bind("<Escape>", self._clear_search)
+        self.search_var.trace_add("write", lambda *_: self._on_search_changed())
+        tk.Label(tools, text="排序", bg=CARD, fg=MUTED,
+                 font=self.app.F(8)).pack(side="left")
+        self.sort_combo = ttk.Combobox(
+            tools, textvariable=self.sort_var, state="readonly", width=12,
+            values=("名称 A→Z", "名称 Z→A", "最新修改", "文件大小", "类型"),
+            font=self.app.F(9))
+        self.sort_combo.pack(side="left", padx=(6, 0))
+        self.sort_combo.bind("<<ComboboxSelected>>",
+                             lambda e: self._render_grid())
+        self.sort_var.trace_add("write", lambda *_: self._render_grid())
+
         self.grid_canvas = tk.Canvas(right, bg=BG2,
                                      highlightthickness=0, bd=0)
-        self.grid_canvas.grid(row=1, column=0, sticky="nsew")
+        self.grid_canvas.grid(row=2, column=0, sticky="nsew")
         sb = SlimScrollbar(right, command=self.grid_canvas.yview,
                            bg=BG2, thumb=BORDER, hover=ACCENT)
-        sb.grid(row=1, column=1, sticky="ns")
+        sb.grid(row=2, column=1, sticky="ns")
         self.grid_canvas.configure(yscrollcommand=sb.set)
         self.grid_canvas.bind("<Configure>", lambda e: self._render_grid())
         self.grid_canvas.bind("<Button-1>", self._grid_press)
@@ -11441,8 +12168,8 @@ class AssetManager(tk.Toplevel):
         self.grid_canvas.bind("<F2>", lambda e: self._rename_selected())
 
         foot = tk.Frame(right, bg=CARD)
-        foot.grid(row=2, column=0, columnspan=2, sticky="ew")
-        tk.Label(foot, text="单击选择 · Ctrl 多选 · 拖空白框选 · 双击打开 · Ctrl+C/X/V/Z",
+        foot.grid(row=3, column=0, columnspan=2, sticky="ew")
+        tk.Label(foot, text="单击选择 · Ctrl 多选 · 拖空白框选 · 双击打开 · Ctrl+F 搜索 · Ctrl+C/X/V/Z",
                  bg=CARD, fg=MUTED, font=self.app.F(7), anchor="w").pack(
                      side="left", padx=8, pady=6)
         self.grid_canvas.focus_set()
@@ -11586,9 +12313,17 @@ class AssetManager(tk.Toplevel):
             self.history.append(Path(self.current_path))
         self.current_path = path
         self.selected.clear()
+        if self.search_var.get():
+            self.search_var.set("")
         self.path_var.set(str(path))
         self.reload_mappings()
         self._render_grid()
+        # 更换目录后从顶部开始；否则浏览过长目录后再进子文件夹，
+        # Canvas 会保留原来的滚动比例，只剩最后一行出现在底部。
+        try:
+            self.grid_canvas.yview_moveto(0)
+        except Exception:
+            pass
 
     def _back(self):
         if self.history:
@@ -11611,23 +12346,84 @@ class AssetManager(tk.Toplevel):
             open_in_file_manager(self.current_path)
 
     # ---------- 网格 ----------
+    def _focus_search(self, _event=None):
+        try:
+            self.search_entry.focus_set()
+            self.search_entry.selection_range(0, "end")
+        except Exception:
+            pass
+        return "break"
+
+    def _clear_search(self, _event=None):
+        if self.search_var.get():
+            self.search_var.set("")
+        self.grid_canvas.focus_set()
+        return "break"
+
+    def _on_search_changed(self):
+        if self.current_path is not None:
+            self.selected.clear()
+            self._render_grid()
+
+    def _filtered_sorted(self, raw):
+        query = self.search_var.get().strip().casefold()
+        tokens = query.split()
+        entries = [p for p in raw
+                   if all(t in p.name.casefold() for t in tokens)]
+        mode = self.sort_var.get()
+
+        def stat_attr(p, name):
+            try:
+                return getattr(p.stat(), name)
+            except Exception:
+                return 0
+
+        dirs = [p for p in entries if p.is_dir()]
+        files = [p for p in entries if not p.is_dir()]
+        if mode == "名称 Z→A":
+            dirs.sort(key=lambda p: p.name.casefold(), reverse=True)
+            files.sort(key=lambda p: p.name.casefold(), reverse=True)
+        elif mode == "最新修改":
+            dirs.sort(key=lambda p: (stat_attr(p, "st_mtime"), p.name.casefold()),
+                      reverse=True)
+            files.sort(key=lambda p: (stat_attr(p, "st_mtime"), p.name.casefold()),
+                       reverse=True)
+        elif mode == "文件大小":
+            dirs.sort(key=lambda p: p.name.casefold())
+            files.sort(key=lambda p: (-stat_attr(p, "st_size"), p.name.casefold()))
+        elif mode == "类型":
+            dirs.sort(key=lambda p: p.name.casefold())
+            files.sort(key=lambda p: (p.suffix.lower(), p.name.casefold()))
+        else:
+            dirs.sort(key=lambda p: p.name.casefold())
+            files.sort(key=lambda p: p.name.casefold())
+        return dirs + files
+
     def _render_grid(self):
         c = self.grid_canvas
         c.delete("all")
         self._thumbs = []
         self._items = []
+        self._all_items = []
         if self.current_path is None:
+            self._update_selection_label()
             return
         try:
-            entries = sorted(
-                self.current_path.iterdir(),
-                key=lambda p: (not p.is_dir(), p.name.lower()))
+            raw = list(self.current_path.iterdir())
         except Exception as exc:
             self.app.toast(f"读取文件夹失败：{exc}")
             return
+        self._all_items = raw
+        entries = self._filtered_sorted(raw)
         self._items = entries
         cw = max(300, c.winfo_width())
         cols = max(1, (cw - 8) // self.CELL_W)
+        if not entries:
+            query = self.search_var.get().strip()
+            c.create_text(cw / 2, 56,
+                          text=f"没有匹配「{query}」的文件" if query
+                          else "这个文件夹是空的",
+                          fill=self.app.T("MUTED"), font=self.app.F(9))
         for i, p in enumerate(entries):
             row, col = divmod(i, cols)
             x = 8 + col * self.CELL_W
@@ -11687,8 +12483,11 @@ class AssetManager(tk.Toplevel):
                           fill=accent if selected else self.app.T("FG"),
                           font=self.app.F(8), tags=(tag,))
         rows = max(1, (len(entries) + cols - 1) // cols)
-        c.configure(scrollregion=(0, 0, cols * self.CELL_W + 16,
-                                  rows * self.CELL_H + 16))
+        content_h = rows * self.CELL_H + 16
+        c.configure(scrollregion=(0, 0, cols * self.CELL_W + 16, content_h))
+        if content_h <= c.winfo_height():
+            # 内容缩到一屏内时回到顶部，避免旧滚动比例留下大片空白。
+            c.yview_moveto(0)
         self._update_selection_label()
 
     SHELL_ICON_EXTS = {
@@ -11734,14 +12533,23 @@ class AssetManager(tk.Toplevel):
             return None
 
     def _wheel(self, event):
-        self.grid_canvas.yview_scroll(int(-event.delta / 120), "units")
+        delta = getattr(event, "delta", 0)
+        if delta:
+            step = -int(delta / 120)
+            if step == 0:
+                step = -1 if delta > 0 else 1
+            self.grid_canvas.yview_scroll(step, "units")
+        return "break"
 
     def _item_at(self, event):
         c = self.grid_canvas
-        for i in range(len(self._items)):
+        ex, ey = c.canvasx(event.x), c.canvasy(event.y)
+        # 后面的格子先画、在上面；相邻格子的卡片阴影/文字 bbox 会重叠，
+        # 所以从后往前找，点到谁就返回谁。
+        for i in range(len(self._items) - 1, -1, -1):
             bbox = c.bbox(f"item{i}")
-            if bbox and bbox[0] <= event.x <= bbox[2] and \
-                    bbox[1] <= event.y <= bbox[3]:
+            if bbox and bbox[0] <= ex <= bbox[2] and \
+                    bbox[1] <= ey <= bbox[3]:
                 return i
         return None
 
@@ -11754,7 +12562,8 @@ class AssetManager(tk.Toplevel):
             if not ctrl:
                 self.selected.clear()
                 self._render_grid()
-            self._box_start = (event.x, event.y)
+            self._box_start = (self.grid_canvas.canvasx(event.x),
+                               self.grid_canvas.canvasy(event.y))
             self._box_id = None
             return
         path = self._items[idx]
@@ -11782,8 +12591,9 @@ class AssetManager(tk.Toplevel):
         if self._box_id is not None:
             c.delete(self._box_id)
         x0, y0 = self._box_start
+        ex, ey = c.canvasx(event.x), c.canvasy(event.y)
         self._box_id = c.create_rectangle(
-            x0, y0, event.x, event.y, outline=self.app.T("ACCENT"),
+            x0, y0, ex, ey, outline=self.app.T("ACCENT"),
             dash=(4, 3), width=1.5)
 
     def _grid_release(self, event):
@@ -11792,7 +12602,7 @@ class AssetManager(tk.Toplevel):
         if self._box_id is not None:
             c = self.grid_canvas
             x0, y0 = self._box_start
-            x1, y1 = event.x, event.y
+            x1, y1 = c.canvasx(event.x), c.canvasy(event.y)
             self.selected = set()
             for i, p in enumerate(self._items):
                 bbox = c.bbox(f"item{i}")
@@ -12082,6 +12892,92 @@ class AssetManager(tk.Toplevel):
         open_in_file_manager(path)
 
 
+def _looks_like_update_zip(path):
+    """A BLUE update archive contains BLUE.exe plus its _internal folder."""
+    try:
+        if not str(path).lower().endswith(".zip"):
+            return False
+        with zipfile.ZipFile(path) as z:
+            names = [n.filename.replace("\\", "/").lower()
+                     for n in z.infolist()]
+        has_exe = any(n == "blue.exe" or n.endswith("/blue.exe") for n in names)
+        has_internal = any(n.startswith("_internal/")
+                           or "/_internal/" in n for n in names)
+        return bool(has_exe and has_internal)
+    except Exception:
+        return False
+
+
+def install_update_zip(app, path, parent=None):
+    dlg_parent = parent if parent is not None else app.root
+    if not getattr(sys, "frozen", False):
+        messagebox.showinfo(
+            "更新", "当前是源码运行，不能自动替换程序。\n"
+                    "请用打包后的 BLUE.exe，或直接更新源码。",
+            parent=dlg_parent)
+        return
+    cache = SCRIPT_DIR / "更新缓存"
+    try:
+        shutil.rmtree(cache, ignore_errors=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise ValueError("更新包里有非法路径")
+                z.extract(info, cache)
+        base = cache
+        if (base / "BLUE").is_dir() and (base / "BLUE" / "BLUE.exe").exists():
+            base = base / "BLUE"
+        if not (base / "BLUE.exe").exists():
+            raise ValueError("更新包里没有找到 BLUE.exe")
+        if not (base / "_internal").is_dir():
+            raise ValueError("更新包不完整：缺少 _internal 文件夹")
+    except Exception as exc:
+        shutil.rmtree(cache, ignore_errors=True)
+        messagebox.showerror("更新包无效", str(exc), parent=dlg_parent)
+        return
+    if not messagebox.askyesno(
+            "确认更新",
+            "更新会关闭当前 BLUE，然后替换程序文件。\n\n"
+            "blueprints、workflows、skin_head_settings.json、"
+            "导出、临时 都会保留。\n\n继续？",
+            parent=dlg_parent):
+        shutil.rmtree(cache, ignore_errors=True)
+        return
+    src = "更新缓存\\BLUE" if base.name == "BLUE" else "更新缓存"
+    bat = SCRIPT_DIR / "更新.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "cd /d \"%~dp0\"\r\n"
+        "timeout /t 2 /nobreak >nul\r\n"
+        "taskkill /f /im BLUE.exe >nul 2>nul\r\n"
+        f"robocopy \"{src}\" \".\" /E /XD blueprints workflows 导出 临时 "
+        "/XF skin_head_settings.json 更新.bat >nul\r\n"
+        "start \"\" \"BLUE.exe\"\r\n"
+        "rd /s /q \"更新缓存\"\r\n"
+        "del \"%~f0\"\r\n",
+        encoding="utf-8")
+    try:
+        app._save_settings()
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(bat)],
+            cwd=str(SCRIPT_DIR),
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 8))
+    except Exception as exc:
+        messagebox.showerror("启动更新失败", str(exc), parent=dlg_parent)
+        return
+    try:
+        if (dlg_parent is not None and dlg_parent is not app.root
+                and dlg_parent.winfo_exists()):
+            dlg_parent.destroy()
+    except Exception:
+        pass
+    app.on_close()
+
+
+
 def open_settings_window(app):
     T = app.T
     BG, BG2, CARD = T("BG"), T("BG2"), T("CARD")
@@ -12092,22 +12988,60 @@ def open_settings_window(app):
     win = tk.Toplevel(app.root)
     win.title("设置")
     win.configure(bg=BG)
-    center_window(win, 560, 820)
-    win.resizable(False, False)
+    center_window(win, 600, 900)
+    win.resizable(True, True)
     win.transient(app.root)
     win.grab_set()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.minsize(min(500, max(360, sw - 40)), min(420, max(280, sh - 80)))
 
-    def make_card(title):
-        card = tk.Frame(win, bg=CARD, highlightthickness=1,
+    # 高 DPI / 小屏幕：内容放进可滚动区域，底部按钮固定留在窗口里。
+    btns = tk.Frame(win, bg=BG)
+    btns.pack(side="bottom", fill="x", padx=18, pady=(8, 16))
+    scroll_wrap = tk.Frame(win, bg=BG)
+    scroll_wrap.pack(side="top", fill="both", expand=True)
+    settings_canvas = tk.Canvas(scroll_wrap, bg=BG, highlightthickness=0,
+                                bd=0, yscrollincrement=24)
+    settings_scroll = SlimScrollbar(
+        scroll_wrap, command=settings_canvas.yview, bg=BG,
+        thumb=BORDER, hover=ACCENT)
+    settings_canvas.configure(yscrollcommand=settings_scroll.set)
+    settings_scroll.pack(side="right", fill="y")
+    settings_canvas.pack(side="left", fill="both", expand=True)
+    content = tk.Frame(settings_canvas, bg=BG)
+    content_window = settings_canvas.create_window(
+        (0, 0), window=content, anchor="nw")
+    content.bind("<Configure>", lambda e: settings_canvas.configure(
+        scrollregion=settings_canvas.bbox("all")))
+    settings_canvas.bind("<Configure>", lambda e: settings_canvas.itemconfigure(
+        content_window, width=e.width))
+
+    def _settings_wheel(event):
+        try:
+            if settings_canvas.winfo_exists():
+                delta = getattr(event, "delta", 0)
+                if delta:
+                    settings_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+        except Exception:
+            pass
+        return "break"
+    win.bind("<MouseWheel>", _settings_wheel)
+    win.bind("<Escape>", lambda e: win.destroy())
+    tk.Frame(content, bg=BG, height=18).pack(fill="x")
+
+    def make_card(title, tip=None):
+        card = tk.Frame(content, bg=CARD, highlightthickness=1,
                         highlightbackground=BORDER)
-        card.pack(fill="x", padx=18, pady=(0, 12))
+        card.pack(fill="x", padx=18, pady=(0, 10))
         hdr = tk.Frame(card, bg=CARD_HEADER)
         hdr.pack(fill="x")
-        tk.Label(hdr, text=title, bg=CARD_HEADER, fg=ACCENT,
-                 font=app.F(10, "bold"), anchor="w").pack(
-                     fill="x", padx=12, pady=6)
+        hdr_label = tk.Label(hdr, text=title, bg=CARD_HEADER, fg=ACCENT,
+                             font=app.F(10, "bold"), anchor="w")
+        hdr_label.pack(fill="x", padx=14, pady=6)
+        if tip:
+            HoverTip(app, hdr_label, tip)
         body = tk.Frame(card, bg=CARD)
-        body.pack(fill="x", padx=12, pady=10)
+        body.pack(fill="x", padx=14, pady=12)
         return body
 
     def make_segment(parent, options, current, on_change):
@@ -12137,28 +13071,34 @@ def open_settings_window(app):
             buttons[val] = b
         refresh(current)
 
-    tk.Frame(win, bg=BG, height=18).pack(fill="x")
-    btns = tk.Frame(win, bg=BG)
-    btns.pack(side="bottom", fill="x", padx=18, pady=(8, 16))
-
-    body1 = make_card("界面主题")
+    body1 = make_card("界面主题", "主题只改变窗口、画布和图标配色，不影响导出的图片。")
     theme_var = tk.StringVar(value=app.settings["theme"])
-    make_segment(body1, (("dark", "墨夜"), ("light", "墨白"),
-                         ("sand", "暖沙"), ("forest", "森林"),
-                         ("sakura", "樱粉")),
+    theme_row = tk.Frame(body1, bg=CARD)
+    theme_row.pack(fill="x")
+    tk.Label(theme_row, text="主题", bg=CARD, fg=MUTED,
+             font=app.F(8), width=8, anchor="w").pack(side="left")
+    make_segment(theme_row, (("dark", "墨夜"), ("light", "墨白"),
+                             ("sand", "暖沙"), ("forest", "森林"),
+                             ("sakura", "樱粉")),
                  app.settings["theme"], lambda v: theme_var.set(v))
 
-    body2 = make_card("导出背景")
+    body2 = make_card(
+        "导出背景",
+        "这个颜色会联动：自动裁白、增加边缘、自动装箱和导出。\n"
+        "自动裁白 / 自动装箱会把它当成背景色；增加边缘用它填边。")
     fill_var = tk.StringVar(value="fill" if app.settings.get("bg_fill")
                             else "none")
     state = {"hex": app.settings["bg_color_hex"]}
     row = tk.Frame(body2, bg=CARD)
-    row.pack(fill="x")
-    swatch = tk.Label(row, bg=state["hex"], width=4, height=2,
-                      relief="solid", bd=1)
+    row.pack(fill="x", pady=(0, 8))
+    tk.Label(row, text="颜色", bg=CARD, fg=MUTED,
+             font=app.F(8), width=8, anchor="w").pack(side="left")
+    swatch = tk.Canvas(row, bg=state["hex"], width=30, height=30,
+                       highlightthickness=1, highlightbackground=BORDER,
+                       highlightcolor=ACCENT, bd=0)
     swatch.pack(side="left")
     hex_text = tk.Label(row, text=state["hex"], bg=CARD, fg=MUTED,
-                        font=app.F(9))
+                        font=("Consolas", 9))
     hex_text.pack(side="left", padx=(10, 0))
 
     def pick_color():
@@ -12169,31 +13109,41 @@ def open_settings_window(app):
             swatch.configure(bg=state["hex"])
             hex_text.configure(text=state["hex"])
 
-    ttk.Button(row, text="选择颜色…", command=pick_color).pack(
-        side="left", padx=(14, 0))
-    make_segment(body2, (("none", "透明背景"), ("fill", "填充颜色")),
+    ttk.Button(row, text="选择颜色…", command=pick_color).pack(side="right")
+    bg_row = tk.Frame(body2, bg=CARD)
+    bg_row.pack(fill="x", pady=(0, 8))
+    tk.Label(bg_row, text="导出方式", bg=CARD, fg=MUTED,
+             font=app.F(8), width=8, anchor="w").pack(side="left")
+    make_segment(bg_row, (("none", "透明背景"), ("fill", "填充颜色")),
                  fill_var.get(), lambda v: fill_var.set(v))
-    tk.Label(body2, text="填充颜色只在导出时生效；透明背景会保留 PNG 透明区域。",
-             bg=CARD, fg=MUTED, font=app.F(8), anchor="w",
-             justify="left", wraplength=370).pack(fill="x", pady=(8, 0))
+    bg_hint = tk.Label(
+        body2,
+        text="只在导出时生效；透明背景会保留 PNG 透明区域。\n"
+             "联动节点：自动裁白 · 增加边缘 · 自动装箱 · 导出",
+        bg=CARD, fg=MUTED, font=app.F(8), anchor="w",
+        justify="left", wraplength=430)
+    bg_hint.pack(fill="x", pady=(2, 0))
+    HoverTip(app, bg_hint,
+             "设置里的背景色不是只给导出用：自动裁白和自动装箱按它找背景，"
+             "增加边缘用它在四周补边。修改后新运行的流程会使用新颜色。")
 
-    body_paths = make_card("文件夹位置")
+    body_paths = make_card("文件夹位置", "图像导出、导入的包、导出的包分别放在哪里。")
     path_vars = {}
     for key, label in (
             ("export_dir", "图像导出"),
             ("import_pkg_dir", "导入的包"),
             ("export_pkg_dir", "导出的包")):
         r = tk.Frame(body_paths, bg=CARD)
-        r.pack(fill="x", pady=3)
+        r.pack(fill="x", pady=4)
         tk.Label(r, text=label, bg=CARD, fg=FG, font=app.F(8),
-                 width=7, anchor="w").pack(side="left")
+                 width=8, anchor="w").pack(side="left")
         var = tk.StringVar(value=app.settings.get(key, ""))
         path_vars[key] = var
         tk.Entry(r, textvariable=var, bg=BG2, fg=FG,
                  insertbackground=FG, relief="flat", highlightthickness=1,
                  highlightbackground=BORDER, highlightcolor=ACCENT,
                  font=app.F(8)).pack(side="left", fill="x", expand=True,
-                                      padx=(4, 4), ipady=2)
+                                      padx=(6, 6), ipady=3)
 
         def browse(v=var):
             path = filedialog.askdirectory(parent=win)
@@ -12204,89 +13154,30 @@ def open_settings_window(app):
     tk.Label(body_paths,
              text="可以填绝对路径；留空或相对路径会按程序目录处理。目录不存在会自动创建。",
              bg=CARD, fg=MUTED, font=app.F(8), anchor="w",
-             justify="left", wraplength=460).pack(fill="x", pady=(6, 0))
+             justify="left", wraplength=460).pack(fill="x", pady=(8, 0))
 
-    body3 = make_card("软件更新")
+    body3 = make_card("软件更新", "只替换程序文件；蓝图、流程、设置和导出都会保留。")
     tk.Label(body3, text=f"当前版本  {APP_VERSION}", bg=CARD, fg=FG,
              font=app.F(10, "bold"), anchor="w").pack(fill="x")
 
     repo_row = tk.Frame(body3, bg=CARD)
     repo_row.pack(fill="x", pady=(6, 4))
     tk.Label(repo_row, text="更新源", bg=CARD, fg=MUTED,
-             font=app.F(8)).pack(side="left")
+             font=app.F(8), width=8, anchor="w").pack(side="left")
     repo_var = tk.StringVar(value=app.settings.get(
         "update_repo", "Tuenztoo/BLUE_"))
     tk.Entry(repo_row, textvariable=repo_var, bg=BG2, fg=FG,
              insertbackground=FG, relief="flat", highlightthickness=1,
              highlightbackground=BORDER, highlightcolor=ACCENT,
              font=app.F(9)).pack(side="left", fill="x", expand=True,
-                                  padx=(8, 4), ipady=2)
+                                  padx=(6, 6), ipady=3)
     tk.Label(body3,
              text="软件会从这个仓库检查新版本；保持默认即可。",
              bg=CARD, fg=MUTED, font=app.F(8), anchor="w",
              justify="left", wraplength=460).pack(fill="x", pady=(0, 6))
 
     def install_zip(path):
-        if not getattr(sys, "frozen", False):
-            messagebox.showinfo(
-                "更新", "当前是源码运行，不能自动替换程序。\n"
-                        "请用打包后的 BLUE.exe，或直接更新源码。",
-                parent=win)
-            return
-        cache = SCRIPT_DIR / "更新缓存"
-        try:
-            shutil.rmtree(cache, ignore_errors=True)
-            cache.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(path) as z:
-                for info in z.infolist():
-                    name = info.filename.replace("\\", "/")
-                    if name.startswith("/") or ".." in name.split("/"):
-                        raise ValueError("更新包里有非法路径")
-                    z.extract(info, cache)
-            base = cache
-            if (base / "BLUE").is_dir() and (base / "BLUE" / "BLUE.exe").exists():
-                base = base / "BLUE"
-            if not (base / "BLUE.exe").exists():
-                raise ValueError("更新包里没有找到 BLUE.exe")
-            if not (base / "_internal").is_dir():
-                raise ValueError("更新包不完整：缺少 _internal 文件夹")
-        except Exception as exc:
-            shutil.rmtree(cache, ignore_errors=True)
-            messagebox.showerror("更新包无效", str(exc), parent=win)
-            return
-        if not messagebox.askyesno(
-                "确认更新",
-                "更新会关闭当前 BLUE，然后替换程序文件。\n\n"
-                "blueprints、workflows、skin_head_settings.json、"
-                "导出、临时 都会保留。\n\n继续？",
-                parent=win):
-            shutil.rmtree(cache, ignore_errors=True)
-            return
-        src = "更新缓存\\BLUE" if base.name == "BLUE" else "更新缓存"
-        bat = SCRIPT_DIR / "更新.bat"
-        bat.write_text(
-            "@echo off\r\n"
-            "chcp 65001 >nul\r\n"
-            "cd /d \"%~dp0\"\r\n"
-            "timeout /t 2 /nobreak >nul\r\n"
-            "taskkill /f /im BLUE.exe >nul 2>nul\r\n"
-            f"robocopy \"{src}\" \".\" /E /XD blueprints workflows 导出 临时 "
-            "/XF skin_head_settings.json 更新.bat >nul\r\n"
-            "start \"\" \"BLUE.exe\"\r\n"
-            "rd /s /q \"更新缓存\"\r\n"
-            "del \"%~f0\"\r\n",
-            encoding="utf-8")
-        try:
-            app._save_settings()
-            subprocess.Popen(
-                ["cmd.exe", "/c", str(bat)],
-                cwd=str(SCRIPT_DIR),
-                creationflags=getattr(subprocess, "DETACHED_PROCESS", 8))
-        except Exception as exc:
-            messagebox.showerror("启动更新失败", str(exc), parent=win)
-            return
-        win.destroy()
-        app.on_close()
+        return install_update_zip(app, path, parent=win)
 
     def import_update():
         path = filedialog.askopenfilename(
@@ -12433,11 +13324,12 @@ def open_settings_window(app):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    check_btn = ttk.Button(body3, text="检查更新",
+    check_btn = ttk.Button(body3, text="检查更新", width=12,
                            command=check_update)
     check_btn.pack(side="left", pady=(2, 0))
-    ttk.Button(body3, text="导入本地更新包…", command=import_update).pack(
-        side="left", padx=(8, 0), pady=(2, 0))
+    ttk.Button(body3, text="导入本地更新包…", width=16,
+               command=import_update).pack(
+        side="left", padx=(10, 0), pady=(2, 0))
 
     def apply_and_close():
         old_theme = app.settings["theme"]
@@ -12483,6 +13375,10 @@ class SkinHeadApp:
         self._drop_hide_job = None
         self._drop_visible = False
         self._drop_size = None
+        self._hub_commands = {}
+        self._kb_focus = None
+        self._hub_tip = None
+        self._hub_tip_job = None
 
         try:
             families = set(tkfont.families(root))
@@ -12542,10 +13438,10 @@ class SkinHeadApp:
         self._round_job = None
         root.bind("<Escape>", self._exit_fullscreen)
         center_window(root, 940, 444)
-        root.minsize(880, 420)
         _sw, _sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        self._base_geometry = (f"940x444+{max(0, (_sw - 940) // 2)}"
-                               f"+{max(0, (_sh - 444) // 3)}")
+        root.minsize(min(880, max(600, _sw - 32)),
+                     min(420, max(320, _sh - 80)))
+        self._base_geometry = root.geometry()
 
         path = self.settings.get("last_source", "")
         if path and Path(path).exists():
@@ -12951,6 +13847,12 @@ class SkinHeadApp:
             except Exception:
                 pass
         self._hub_jobs = {}
+        self._hub_commands = {}
+        try:
+            self._hub_tip_cancel_hide()
+        except Exception:
+            pass
+        self._hub_tip = None
         for job in (getattr(self, "_intro_job", None),
                     getattr(self, "_status_fade_job", None)):
             if job is not None:
@@ -13042,20 +13944,35 @@ class SkinHeadApp:
 
         self.hub = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0)
         self.hub.pack(fill="both", expand=True)
+        self.hub.configure(takefocus=1)
         self._setup_dnd()
 
         self.flow_combo = ttk.Combobox(
             self.hub, textvariable=self.workflow_var, state="readonly",
             postcommand=self.refresh_workflow_list, font=self.F(10))
         self.flow_combo.bind("<<ComboboxSelected>>", self._on_flow_selected)
+        self._flow_combo_tip = HoverTip(
+            self, self.flow_combo,
+            "流程：决定这次按什么顺序处理。下拉选择已有流程；它和蓝图分开保存。")
 
         self.refresh_workflow_list()
         self._update_source_label()
         self.hub.bind("<Configure>", self._on_hub_configure)
+        self.root.bind("<Tab>", self._main_tab)
+        self.root.bind("<Shift-Tab>", self._main_tab)
+        self.root.bind("<Return>", self._main_activate)
+        self.root.bind("<space>", self._main_activate)
+        self.root.bind("<Control-o>", lambda e: self._main_shortcut(e, self.pick_source))
+        self.root.bind("<Control-e>", lambda e: self._main_shortcut(e, self.open_flow_editor))
+        self.root.bind("<F5>", lambda e: self._main_shortcut(e, self.run_selected_flow))
+        self.root.bind("<Control-b>", lambda e: self._main_shortcut(e, self.open_blueprint_editor))
+        self.root.bind("<Control-m>", lambda e: self._main_shortcut(e, self.open_asset_manager))
+        self.root.bind("<Control-Shift-E>", lambda e: self._main_shortcut(e, self.open_export_package))
         self._intro_step = 0
         self.root.after(10, self._draw_hub)
         if HAS_DND:
-            self.status_var.set("就绪 · 可将捆绑包/整合包拖入窗口导入")
+            self.status_var.set(
+                "就绪 · 可拖入皮肤 PNG / 流程包 / 更新包 · Tab 切换按钮，Enter 打开")
 
     def rebuild_ui(self):
         self.build_ui()
@@ -13067,6 +13984,91 @@ class SkinHeadApp:
             except Exception:
                 pass
         self._layout_job = self.root.after(16, self._draw_hub)
+
+    # ---------- 键盘可访问：主界面卡片 Tab 导航 ----------
+    def _main_tab(self, event=None):
+        if event is None:
+            return "break"
+        w = getattr(event, "widget", None)
+        if isinstance(w, (tk.Entry, tk.Text, ttk.Combobox, tk.Listbox)):
+            return None
+        order = ["src", "pick", "edit", "run", "flow", "plus",
+                 "tool_bp", "tool_am", "tool_export",
+                 "tool_about", "tool_doc", "tool_set"]
+        order = [n for n in order if n in getattr(self, "_hub_commands", {})]
+        if not order:
+            return "break"
+        try:
+            idx = order.index(getattr(self, "_kb_focus", None))
+        except ValueError:
+            idx = -1
+        shift = bool(getattr(event, "state", 0) & 0x1)
+        if getattr(event, "keysym", "") == "ISO_Left_Tab":
+            shift = True
+        step = -1 if shift else 1
+        self._set_kb_focus(order[(idx + step) % len(order)])
+        return "break"
+
+    def _set_kb_focus(self, name):
+        old = getattr(self, "_kb_focus", None)
+        if old and old != name and old in getattr(self, "_hub_style", {}):
+            self._hub_hover_to(old, False)
+        self._kb_focus = name
+        if name in getattr(self, "_hub_style", {}):
+            self._hub_hover_to(name, True)
+        label = HUB_LABELS.get(name, name)
+        hint = "Enter 打开" if name in ("src", "pick", "edit", "run",
+                                        "plus", "tool_bp", "tool_am",
+                                        "tool_export", "tool_about",
+                                        "tool_doc", "tool_set") else "Tab 切换，下拉框里用上下键选流程"
+        self.toast(f"键盘焦点：{label} · {hint}")
+
+    def _main_activate(self, event=None):
+        if event is not None and isinstance(
+                getattr(event, "widget", None),
+                (tk.Entry, tk.Text, ttk.Combobox, tk.Listbox)):
+            return None
+        name = getattr(self, "_kb_focus", None)
+        cmd = getattr(self, "_hub_commands", {}).get(name)
+        if cmd is None:
+            return None
+        self._hub_press(name)
+        self.root.after(120, lambda: self._hub_release(name))
+        cmd()
+        return "break"
+
+    def _main_shortcut(self, event, command):
+        if event is not None and isinstance(
+                getattr(event, "widget", None),
+                (tk.Entry, tk.Text, ttk.Combobox, tk.Listbox)):
+            return None
+        command()
+        return "break"
+
+    def _hub_tip_schedule(self, name, x_root, y_root):
+        self._hub_tip_cancel_hide()
+        text = HUB_TIPS.get(name)
+        if not text:
+            return
+        def show():
+            self._hub_tip_job = None
+            if name not in self._hub_hovering:
+                return
+            if self._hub_tip is None:
+                self._hub_tip = FloatingTip(self, self.hub)
+            self._hub_tip.show(text, x_root, y_root)
+        self._hub_tip_job = self.root.after(650, show)
+
+    def _hub_tip_cancel_hide(self):
+        job = getattr(self, "_hub_tip_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._hub_tip_job = None
+        if getattr(self, "_hub_tip", None) is not None:
+            self._hub_tip.hide()
 
     # ---------- 主界面绘制 ----------
     def _intro_tick(self):
@@ -13226,18 +14228,29 @@ class SkinHeadApp:
 
     def _hub_bind(self, name, command):
         c = self.hub
+        self._hub_commands[name] = command
 
         def on_press(_e):
+            self.hub.focus_set()
+            self._kb_focus = name
             self._hub_press(name)
             self.root.after(140, lambda: self._hub_release(name))
             command()
 
+        def on_enter(e):
+            self._hub_hover_to(name, True)
+            c.configure(cursor="hand2")
+            self._hub_tip_schedule(name, e.x_root, e.y_root)
+
+        def on_leave(_e):
+            self._hub_hover_to(name, False)
+            c.configure(cursor="arrow")
+            self._hub_tip_cancel_hide()
+
         c.tag_bind(name, "<ButtonPress-1>", on_press)
         c.tag_bind(name, "<ButtonRelease-1>", lambda e: self._hub_release(name))
-        c.tag_bind(name, "<Enter>", lambda e: (
-            self._hub_hover_to(name, True), c.configure(cursor="hand2")))
-        c.tag_bind(name, "<Leave>", lambda e: (
-            self._hub_hover_to(name, False), c.configure(cursor="arrow")))
+        c.tag_bind(name, "<Enter>", on_enter)
+        c.tag_bind(name, "<Leave>", on_leave)
 
     def _hub_icon(self, c, kind, cx, cy, p, color, tags=()):
         """细线小图标（16px 网格，随 p 缩放）。"""
@@ -13291,6 +14304,7 @@ class SkinHeadApp:
         self._hub_photo = {}
         self._hub_pressed = set()
         self._hub_hovering = set()
+        self._hub_tip_cancel_hide()
         c.delete("all")
 
         # 入场：内容整体从下方 10px 轻缓落位（只做一次）
@@ -13561,6 +14575,13 @@ class SkinHeadApp:
                 st["wire_w"] = 1.6 * p
                 st["wire_color"] = color
                 st["wire_dim"] = dim
+        if getattr(self, "_kb_focus", None) in self._hub_commands:
+            self.root.after_idle(self._reapply_kb_focus)
+
+    def _reapply_kb_focus(self):
+        name = getattr(self, "_kb_focus", None)
+        if name in getattr(self, "_hub_style", {}):
+            self._hub_hover_to(name, True)
 
     def _source_texts(self):
         if self.source_path is None:
@@ -13571,6 +14592,23 @@ class SkinHeadApp:
                 self._fit("点击卡片或右侧按钮更换源文件", 176, "f8"))
 
     # ---------- 源文件 ----------
+    def load_source_path(self, path, notify=True):
+        """把一张本地图片设为源文件（用于文件选择和拖放共用）。"""
+        try:
+            load_rgba(path)
+        except Exception as exc:
+            messagebox.showerror("打不开", f"这个文件读不了：\n{exc}",
+                                 parent=self.root)
+            return False
+        self.source_path = Path(path)
+        self.settings["last_source"] = str(path)
+        self._update_source_label()
+        self._save_settings()
+        self._draw_hub()
+        if notify:
+            self.toast(f"已导入源文件：{Path(path).name}")
+        return True
+
     def pick_source(self):
         path = filedialog.askopenfilename(
             title="选择 Minecraft 皮肤",
@@ -13578,18 +14616,7 @@ class SkinHeadApp:
             parent=self.root)
         if not path:
             return
-        try:
-            load_rgba(path)
-        except Exception as exc:
-            messagebox.showerror("打不开", f"这个文件读不了：\n{exc}",
-                                 parent=self.root)
-            return
-        self.source_path = Path(path)
-        self.settings["last_source"] = path
-        self._update_source_label()
-        self._save_settings()
-        self._draw_hub()
-        self.toast(f"源文件：{Path(path).name}")
+        return self.load_source_path(path)
 
     def _update_source_label(self):
         if self.source_path is None:
@@ -13633,12 +14660,13 @@ class SkinHeadApp:
         self._draw_hub()
 
     # ---------- 打开编辑器 ----------
-    def open_flow_editor(self, focus_node=None):
+    def open_flow_editor(self, focus_node=None, highlight_failed=False):
         name = self.workflow_var.get()
         if not name:
             self.new_workflow()
             return
-        editor = FlowEditor(self, name, focus_node=focus_node)
+        editor = FlowEditor(self, name, focus_node=focus_node,
+                            highlight_failed=highlight_failed)
         self.wait_window(editor)
         self.refresh_workflow_list()
         self._update_flow_hint()
@@ -13724,7 +14752,8 @@ class SkinHeadApp:
             self.toast("流程已中止")
             fid = getattr(runner, "failed_node_id", None) if runner is not None else None
             if fid is not None:
-                self.root.after(250, lambda: self.open_flow_editor(focus_node=fid))
+                self.root.after(250, lambda: self.open_flow_editor(
+                    focus_node=fid, highlight_failed=True))
 
     def open_about(self):
         T = self.T
@@ -13853,6 +14882,8 @@ class SkinHeadApp:
         b("流程卡片下面是蓝图编辑器、资源管理器、导出。")
         b("右上角：关于 / 使用教程 / 设置。主题有深色、浅色、暖沙、森林、樱粉。")
         b("捆绑包 / 整合包的文件夹或 zip 可以拖进主窗口，先预览再确认导入。")
+        b("皮肤图片也可以直接拖进主窗口设为源文件；更新 zip 拖进来会先确认，再替换程序并保留流程、蓝图和设置。")
+        b("主界面按 Tab 依次选中按钮，Enter 打开；Ctrl+O 选源文件，Ctrl+E 流程编辑器，Ctrl+B 蓝图编辑器，Ctrl+M 资源管理器，F5 启动流程。")
         b("顶部三步：选皮肤 → 选流程 → 启动流程。当前该做哪一步会亮着。")
 
         h1("流程编辑器")
@@ -13862,8 +14893,9 @@ class SkinHeadApp:
         b("左键拖节点：移动；框选空白：多选。Ctrl+左键 加减选；Delete 删除所选。")
         b("右键空白：添加节点 / 自动对齐；右键节点：跳过、删除、编辑进度步骤。")
         b("Alt+左键点端口圆点：删除那条线。Ctrl+S：保存。")
+        b("Ctrl+Z 撤销，Ctrl+Y 重做；R 自动对齐。悬停节点会显示该节点的术语提示。")
         b("顶部菜单：文件 / 编辑 / 视图 / 帮助。鼠标停在菜单名上展开，移开收起。")
-        b("删除节点前会确认。删除后相关连线也一起删掉。")
+        b("删除节点前会确认；误删可以用 Ctrl+Z 恢复。删除后相关连线也一起删掉。")
         h2("节点")
         mono("""源文件     读整张皮肤 PNG
 暂停       停下来问文字；有图时导出到临时文件夹，改完再继续
@@ -13922,12 +14954,15 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
         b("可以用 + - * / %、括号，以及 round、int、floor、ceil、abs、str、upper、lower、max、min。")
         b("导出文件夹名只能用公用变量；L / W 这类要等某个 Result 才算得出来。")
         b("Top 菜单：文件 / 蓝图 / 编辑 / 视图 / 帮助。帮助里的「使用教程」就是这里。")
+        b("Ctrl+Z 撤销，Ctrl+Y 重做；R 自动对齐节点。选区和映射删除前会确认。")
+        b("悬停输入、画布、Result、矩形节点会显示术语说明。")
 
         h1("进度窗和暂停")
         p("运行时右下角会出现一张置顶进度卡片。默认在屏幕右下角；只有真正拖动后才记住位置，右键可以「重置到右下角」。")
         b("顶部显示流程名、当前步骤、已完成步数和百分比。进度条是缓动的。")
         b("当前步骤有呼吸圆点。成功会变绿并停留约 3 秒；失败保留；停止显示灰色「已停止」。")
         b("内容放不下时滚轮滚动整个卡片。")
+        b("失败时会高亮流程里的失败节点；进度窗左下角的「定位失败节点」可以直接跳回流程编辑器。")
         b("暂停的询问就在当前任务下面：有要填的输入框、文件夹路径和打开文件夹按钮、取消和确定 / 继续。不会再单独弹暂停窗口。")
         b("有图输入的暂停会把当前图写到 临时/暂停_流程名_节点号_时间/。改完 PNG 再继续，后面的节点用改过的图。临时文件不会自动删。")
         b("错误、缺少输入、导出完成后的「打开文件夹？」也都在进度窗里显示或询问。")
@@ -13949,6 +14984,8 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
         b("导出/ 默认导出位置；临时/ 暂停改图；导出的包/ 打包结果。")
         b("备份至少留下 workflows/、blueprints/ 和 skin_head_settings.json。")
         b("设置里能改主题、导出背景、导出目录、导入的包目录、导出的包目录、软件更新仓库。")
+        b("导出背景会联动自动裁白、自动装箱、增加边缘和导出；修改背景色的提示卡会列出这些节点。")
+        b("资源管理器支持 Ctrl+F 搜索、按名称、修改时间、大小或类型排序；拉框选择在滚动后的长文件夹里也按可见位置计算。")
         b("在线更新从 GitHub Releases 读取；只替换程序文件，不动流程、蓝图、设置、导出和临时。")
 
         note("更完整的变量表、节点说明和常见问题见仓库里的 WIKI.md 和使用教程.md。")
@@ -14042,14 +15079,7 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
         scene = Image.alpha_composite(scene.convert("RGBA"), glow).convert("RGB")
 
         d = ImageDraw.Draw(scene)
-        cx, cy = w // 2, h // 2 - 36
-        plus = 34
-        d.line((cx - plus, cy, cx + plus, cy), fill=accent, width=9)
-        d.line((cx, cy - plus, cx, cy + plus), fill=accent, width=9)
-        for x, y in ((cx - plus, cy), (cx + plus, cy),
-                     (cx, cy - plus), (cx, cy + plus)):
-            r = 4
-            d.ellipse((x - r, y - r, x + r, y + r), fill=accent)
+        cx, cy = w // 2, h // 2 - 18
 
         try:
             f_title = ImageFont.truetype(
@@ -14059,13 +15089,16 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
                 "C:/Windows/Fonts/msyhbd.ttc", 14)
         except Exception:
             f_title = f_sub = f_hint = ImageFont.load_default()
-        d.text((cx + 1, cy + 75), "松开左键以导入该文件",
+        # 不再画大加号：只留一条细线、主标题和一行说明，安静一点。
+        d.line((cx - 24, cy - 46, cx + 24, cy - 46),
+               fill=accent, width=3)
+        d.text((cx + 1, cy + 1), "松开以导入",
                font=f_title, fill=(0, 0, 0), anchor="mm")
-        d.text((cx, cy + 74), "松开左键以导入该文件",
+        d.text((cx, cy), "松开以导入",
                font=f_title, fill=(247, 249, 255), anchor="mm")
-        d.text((cx, cy + 108), "捆绑包 / 整合包 · 文件夹或 zip",
+        d.text((cx, cy + 38), "皮肤 PNG  ·  流程包 / 蓝图包  ·  更新包",
                font=f_sub, fill=(190, 203, 222), anchor="mm")
-        d.text((cx, cy + 136), "松手后先预览，确认后再导入",
+        d.text((cx, cy + 68), "更新前会确认；流程、蓝图和设置都会保留",
                font=f_hint, fill=accent, anchor="mm")
         return scene
 
@@ -14171,7 +15204,19 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
         if not paths:
             return
         self._hide_drop_overlay(True)
-        self._import_package_path(paths[0])
+        ps = [Path(p) for p in paths]
+        images = [p for p in ps if p.is_file()
+                  and p.suffix.lower() in
+                  {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}]
+        updates = [p for p in ps if p.is_file()
+                   and _looks_like_update_zip(p)]
+        if updates:
+            install_update_zip(self, str(updates[0]), parent=self.root)
+            return
+        if images:
+            self.load_source_path(images[0])
+            return
+        self._import_package_path(str(ps[0]))
 
     def _import_package_path(self, path):
         try:
@@ -14194,7 +15239,22 @@ Break 拆分 图组拆成多张图，输出口自动跟着上游
 # 入口
 # ====================================================================
 
+def _enable_windows_dpi_awareness():
+    """Use physical pixels on high-DPI Windows instead of bitmap blurring."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        # PROCESS_SYSTEM_DPI_AWARE (1): Tk's window sizes stay in physical px.
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def main():
+    _enable_windows_dpi_awareness()
     if HAS_DND and TkinterDnD is not None:
         root = TkinterDnD.Tk()
     else:
@@ -14212,51 +15272,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
